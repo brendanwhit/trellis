@@ -377,6 +377,16 @@ pub fn fast_forward_branch(repo_path: &str, branch: &str) -> Result<(), GitError
     Ok(())
 }
 
+pub fn origin_ref(branch: &str) -> String {
+    format!("origin/{branch}")
+}
+
+pub fn ref_exists(repo_path: &str, name: &str) -> bool {
+    run(&["rev-parse", "--verify", "--quiet", &format!("{name}^{{commit}}")], Some(repo_path))
+        .status
+        .success()
+}
+
 fn checked_out_at(repo_path: &str, branch: &str) -> Result<Option<String>, GitError> {
     Ok(list_worktrees(repo_path)?
         .into_iter()
