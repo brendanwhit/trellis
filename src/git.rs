@@ -262,6 +262,90 @@ pub fn get_pr_branch(repo_path: &str, pr_number: i64) -> Result<String, GitError
     Ok(branch)
 }
 
+fn gh_stdout(args: &[&str]) -> Result<String, GitError> {
+    let output = Command::new("gh")
+        .args(args)
+        .output()
+        .map_err(|e| GitError(format!("gh: {}", e)))?;
+    if !output.status.success() {
+        return Err(GitError(format!(
+            "gh {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+/// `owner/name` for a GitHub remote URL (ssh or https, with or without `.git`).
+pub fn parse_github_slug(url: &str) -> Option<String> {
+    let url = url.trim().trim_end_matches('/');
+    let rest = [
+        "git@github.com:",
+        "ssh://git@github.com/",
+        "https://github.com/",
+        "http://github.com/",
+        "git://github.com/",
+    ]
+    .iter()
+    .find_map(|p| url.strip_prefix(p))?;
+    let rest = rest.strip_suffix(".git").unwrap_or(rest);
+    let mut parts = rest.split('/');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(owner), Some(name), None) if !owner.is_empty() && !name.is_empty() => {
+            Some(format!("{}/{}", owner, name))
+        }
+        _ => None,
+    }
+}
+
+/// `owner/name` of the repo's `origin` remote, if it is a GitHub URL.
+pub fn origin_github_slug(repo_path: &str) -> Option<String> {
+    let output = run(&["remote", "get-url", "origin"], Some(repo_path));
+    if !output.status.success() {
+        return None;
+    }
+    parse_github_slug(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Every non-archived repo (`owner/name`) of the authenticated GitHub user and
+/// their orgs. An owner whose listing fails (e.g. SAML) is skipped.
+/// The authenticated user's login first, then their orgs.
+pub fn github_owners() -> Result<Vec<String>, GitError> {
+    let login = gh_stdout(&["api", "user", "--jq", ".login"])?;
+    let orgs = gh_stdout(&["api", "user/orgs", "--paginate", "--jq", ".[].login"])?;
+    Ok(std::iter::once(login.trim())
+        .chain(orgs.lines().map(str::trim))
+        .filter(|o| !o.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+pub fn list_github_repos() -> Result<Vec<String>, GitError> {
+    let mut repos = Vec::new();
+    for owner in github_owners()? {
+        let listing = gh_stdout(&[
+            "repo", "list", &owner, "--limit", "1000", "--no-archived",
+            "--json", "nameWithOwner", "--jq", ".[].nameWithOwner",
+        ]);
+        if let Ok(listing) = listing {
+            repos.extend(listing.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()));
+        }
+    }
+    repos.sort();
+    repos.dedup();
+    Ok(repos)
+}
+
+/// Create a private repo with a README commit so its default branch exists.
+pub fn create_github_repo(slug: &str) -> Result<(), GitError> {
+    gh_stdout(&["repo", "create", slug, "--private", "--add-readme"]).map(|_| ())
+}
+
+pub fn clone_github_repo(slug: &str, dest: &Path) -> Result<(), GitError> {
+    gh_stdout(&["repo", "clone", slug, &dest.to_string_lossy()]).map(|_| ())
+}
+
 pub fn fetch_origin(repo_path: &str) -> Result<(), GitError> {
     let fetch = run(&["fetch", "origin"], Some(repo_path));
     if !fetch.status.success() {
@@ -275,13 +359,13 @@ pub fn fetch_origin(repo_path: &str) -> Result<(), GitError> {
 /// without ever merging into some other branch. If `branch` is checked out
 /// somewhere, fast-forward it there; otherwise move the ref directly.
 pub fn fast_forward_branch(repo_path: &str, branch: &str) -> Result<(), GitError> {
-    let checked_out_at = list_worktrees(repo_path)?
-        .into_iter()
-        .find(|wt| wt.branch.as_deref() == Some(branch))
-        .map(|wt| wt.path);
-    let output = match checked_out_at {
+    let output = match checked_out_at(repo_path, branch)? {
         Some(path) => run(&["merge", "--ff-only", &format!("origin/{}", branch)], Some(&path)),
-        None => run(&["fetch", "origin", &format!("{0}:{0}", branch)], Some(repo_path)),
+        // `fetch .` is a local ff-only ref update from the already-fetched tracking ref: no network.
+        None => run(
+            &["fetch", ".", &format!("refs/remotes/origin/{0}:refs/heads/{0}", branch)],
+            Some(repo_path),
+        ),
     };
     if !output.status.success() {
         return Err(GitError(format!(
@@ -303,8 +387,150 @@ pub fn ref_exists(repo_path: &str, name: &str) -> bool {
         .success()
 }
 
-pub fn fetch_branch(repo_path: &str, branch: &str) {
-    run(&["fetch", "origin", branch], Some(repo_path));
+fn checked_out_at(repo_path: &str, branch: &str) -> Result<Option<String>, GitError> {
+    Ok(list_worktrees(repo_path)?
+        .into_iter()
+        .find(|wt| wt.branch.as_deref() == Some(branch))
+        .map(|wt| wt.path))
+}
+
+/// Where a local branch stands relative to `origin/<branch>`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BranchSync {
+    Missing,
+    Equal,
+    /// Strictly behind: local is an ancestor of origin.
+    Behind,
+    /// Has `local_only` commits origin lacks (ahead, or history rewritten upstream).
+    Diverged { local_only: usize },
+}
+
+pub fn branch_sync(repo_path: &str, branch: &str) -> Result<BranchSync, GitError> {
+    if !list_branches(repo_path)?.iter().any(|b| b == branch) {
+        return Ok(BranchSync::Missing);
+    }
+    let range = format!("refs/heads/{0}...refs/remotes/origin/{0}", branch);
+    let output = run(&["rev-list", "--left-right", "--count", &range], Some(repo_path));
+    if !output.status.success() {
+        return Err(GitError(format!(
+            "Failed to compare '{}' with origin: {}",
+            branch,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut counts = text.split_whitespace().map(|n| n.parse::<usize>().unwrap_or(0));
+    let (local_only, origin_only) = (counts.next().unwrap_or(0), counts.next().unwrap_or(0));
+    Ok(match (local_only, origin_only) {
+        (0, 0) => BranchSync::Equal,
+        (0, _) => BranchSync::Behind,
+        (n, _) => BranchSync::Diverged { local_only: n },
+    })
+}
+
+fn worktree_is_clean(path: &str) -> Result<bool, GitError> {
+    let output = run(&["status", "--porcelain"], Some(path));
+    if !output.status.success() {
+        return Err(GitError(format!(
+            "Failed to read status of '{}': {}",
+            path,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(output.stdout.is_empty())
+}
+
+pub fn set_upstream_origin(repo_path: &str, branch: &str) -> Result<(), GitError> {
+    let output = run(
+        &["branch", &format!("--set-upstream-to=origin/{}", branch), branch],
+        Some(repo_path),
+    );
+    if !output.status.success() {
+        return Err(GitError(format!(
+            "could not set upstream of '{}': {}",
+            branch,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
+/// Bring local `branch` up to `origin/<branch>` (call after fetching it): a
+/// strictly-behind branch fast-forwards; a diverged one is reset only when
+/// `reset` is set. Work in progress is never discarded: if a worktree has the
+/// branch checked out it is updated there (merge/reset in the owning worktree,
+/// so other worktrees' checkouts are respected), and only when that worktree is
+/// clean. Otherwise the ref is moved directly. Returns a warning when the
+/// branch was left alone.
+pub fn sync_with_origin(repo_path: &str, branch: &str, reset: bool) -> Result<Option<String>, GitError> {
+    let local_only = match branch_sync(repo_path, branch)? {
+        BranchSync::Missing | BranchSync::Equal => return Ok(None),
+        BranchSync::Behind => 0,
+        BranchSync::Diverged { local_only } => local_only,
+    };
+    let owner = checked_out_at(repo_path, branch)?;
+    if let Some(path) = &owner {
+        if !worktree_is_clean(path)? {
+            return Ok(Some(format!("'{}' has uncommitted changes; not updated to origin", branch)));
+        }
+    }
+    if local_only == 0 {
+        fast_forward_branch(repo_path, branch)?;
+    } else if reset {
+        let target = format!("origin/{}", branch);
+        let output = match &owner {
+            Some(path) => run(&["reset", "--hard", &target], Some(path)),
+            None => run(&["branch", "-f", branch, &target], Some(repo_path)),
+        };
+        if !output.status.success() {
+            return Err(GitError(format!(
+                "could not reset '{}': {}",
+                branch,
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+    } else {
+        return Ok(Some(format!(
+            "'{}' has {} local-only commit(s); kept as is",
+            branch, local_only
+        )));
+    }
+    Ok(None)
+}
+
+pub fn fetch_branch(repo_path: &str, branch: &str) -> Result<(), GitError> {
+    let fetch = run(&["fetch", "origin", branch], Some(repo_path));
+    if !fetch.status.success() {
+        let stderr = String::from_utf8_lossy(&fetch.stderr).trim().to_string();
+        return Err(GitError(format!("git fetch {} failed: {}", branch, stderr)));
+    }
+    Ok(())
+}
+
+fn parse_remote_branches(for_each_ref_output: &str) -> Vec<String> {
+    for_each_ref_output
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("refs/remotes/origin/"))
+        .filter(|b| *b != "HEAD")
+        .map(str::to_string)
+        .collect()
+}
+
+/// Refresh `origin` and list its branches (without the `origin/` prefix).
+pub fn fetch_remote_branches(repo_path: &str) -> Result<Vec<String>, GitError> {
+    fetch_origin(repo_path)?;
+    let output = run(
+        &["for-each-ref", "--format=%(refname)", "refs/remotes/origin"],
+        Some(repo_path),
+    );
+    if !output.status.success() {
+        return Err(GitError(format!(
+            "Failed to list remote branches in '{}': {}",
+            repo_path,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(parse_remote_branches(&String::from_utf8_lossy(&output.stdout)))
 }
 
 pub fn is_branch_merged(repo_path: &str, branch: &str, into: &str) -> Result<bool, GitError> {
@@ -346,12 +572,40 @@ pub(crate) mod tests {
     use std::fs;
     use std::process::Command;
 
-    fn init_repo(dir: &std::path::Path) {
+    pub(crate) fn init_repo(dir: &std::path::Path) {
         Command::new("git").args(["init", "-q"]).current_dir(dir).output().unwrap();
         Command::new("git").args(["config", "user.email", "t@t"]).current_dir(dir).output().unwrap();
         Command::new("git").args(["config", "user.name", "t"]).current_dir(dir).output().unwrap();
         Command::new("git").args(["commit", "--allow-empty", "-qm", "init"]).current_dir(dir).output().unwrap();
         Command::new("git").args(["branch", "-M", "main"]).current_dir(dir).output().unwrap();
+    }
+
+    #[test]
+    fn parse_github_slug_handles_common_remote_forms() {
+        for url in [
+            "git@github.com:faradayio/aviary.git",
+            "git@github.com:faradayio/aviary",
+            "https://github.com/faradayio/aviary.git",
+            "https://github.com/faradayio/aviary",
+            "https://github.com/faradayio/aviary/",
+            "ssh://git@github.com/faradayio/aviary.git",
+        ] {
+            assert_eq!(parse_github_slug(url).as_deref(), Some("faradayio/aviary"), "{url}");
+        }
+    }
+
+    #[test]
+    fn parse_github_slug_rejects_non_github_or_malformed_urls() {
+        for url in [
+            "",
+            "/Users/me/dev/aviary",
+            "git@gitlab.com:faradayio/aviary.git",
+            "https://github.com/faradayio",
+            "https://github.com/a/b/c",
+            "git@github.com:/aviary.git",
+        ] {
+            assert_eq!(parse_github_slug(url), None, "{url}");
+        }
     }
 
     #[test]
@@ -504,5 +758,140 @@ pub(crate) mod tests {
         init_repo(&repo);
         git_out(&repo, &["remote", "add", "origin", "/nonexistent/origin.git"]);
         assert!(fetch_origin(repo.to_str().unwrap()).is_err());
+    }
+
+    #[test]
+    fn remote_branch_parsing_strips_the_origin_prefix_and_drops_head() {
+        let out = "refs/remotes/origin/HEAD\nrefs/remotes/origin/main\nrefs/remotes/origin/feat/a\nrefs/remotes/upstream/x\n";
+        assert_eq!(parse_remote_branches(out), vec!["main".to_string(), "feat/a".to_string()]);
+    }
+
+    #[test]
+    fn fetch_remote_branches_sees_a_branch_pushed_after_the_last_fetch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, _) = repo_behind_origin(tmp.path());
+        let pusher = tmp.path().canonicalize().unwrap().join("pusher");
+        git_out(&pusher, &["push", "-q", "origin", "HEAD:refs/heads/feat/review"]);
+
+        let branches = fetch_remote_branches(repo.to_str().unwrap()).unwrap();
+        assert!(branches.contains(&"feat/review".to_string()));
+        assert!(!branches.iter().any(|b| b == "HEAD"));
+    }
+
+    /// `repo` plus `origin/feat/r` (at `tip`, ahead of local `main`).
+    pub(crate) fn repo_with_remote_branch(root: &std::path::Path) -> (std::path::PathBuf, String) {
+        let (repo, tip) = repo_behind_origin(root);
+        let pusher = root.canonicalize().unwrap().join("pusher");
+        git_out(&pusher, &["push", "-q", "origin", "HEAD:refs/heads/feat/r"]);
+        fetch_origin(repo.to_str().unwrap()).unwrap();
+        (repo, tip)
+    }
+
+    fn diverge_local_feat_r(repo: &std::path::Path) -> String {
+        git_out(repo, &["checkout", "-q", "-b", "feat/r", "main"]);
+        git_out(repo, &["commit", "--allow-empty", "-qm", "local-only"]);
+        let local = git_out(repo, &["rev-parse", "HEAD"]);
+        git_out(repo, &["checkout", "-q", "main"]);
+        local
+    }
+
+    #[test]
+    fn branch_sync_classifies_missing_behind_equal_and_diverged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, _) = repo_with_remote_branch(tmp.path());
+        let path = repo.to_str().unwrap();
+        assert_eq!(branch_sync(path, "feat/r").unwrap(), BranchSync::Missing);
+        git_out(&repo, &["branch", "feat/r", "main"]);
+        assert_eq!(branch_sync(path, "feat/r").unwrap(), BranchSync::Behind);
+        git_out(&repo, &["branch", "-f", "feat/r", "origin/feat/r"]);
+        assert_eq!(branch_sync(path, "feat/r").unwrap(), BranchSync::Equal);
+        git_out(&repo, &["branch", "-D", "feat/r"]);
+        diverge_local_feat_r(&repo);
+        assert_eq!(branch_sync(path, "feat/r").unwrap(), BranchSync::Diverged { local_only: 1 });
+    }
+
+    #[test]
+    fn sync_fast_forwards_a_strictly_behind_branch_with_or_without_a_worktree() {
+        for with_worktree in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (repo, tip) = repo_with_remote_branch(tmp.path());
+            git_out(&repo, &["branch", "feat/r", "main"]);
+            let wt = tmp.path().canonicalize().unwrap().join("wt");
+            if with_worktree {
+                git_out(&repo, &["worktree", "add", "-q", wt.to_str().unwrap(), "feat/r"]);
+            }
+
+            assert_eq!(sync_with_origin(repo.to_str().unwrap(), "feat/r", false).unwrap(), None);
+            assert_eq!(git_out(&repo, &["rev-parse", "feat/r"]), tip);
+            if with_worktree {
+                assert_eq!(git_out(&wt, &["rev-parse", "HEAD"]), tip);
+            }
+        }
+    }
+
+    #[test]
+    fn sync_leaves_a_diverged_branch_alone_unless_reset_is_requested() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, tip) = repo_with_remote_branch(tmp.path());
+        let local = diverge_local_feat_r(&repo);
+        let path = repo.to_str().unwrap();
+
+        let warning = sync_with_origin(path, "feat/r", false).unwrap();
+        assert!(warning.unwrap().contains("1 local-only"));
+        assert_eq!(git_out(&repo, &["rev-parse", "feat/r"]), local);
+
+        assert_eq!(sync_with_origin(path, "feat/r", true).unwrap(), None);
+        assert_eq!(git_out(&repo, &["rev-parse", "feat/r"]), tip);
+    }
+
+    #[test]
+    fn reset_runs_in_the_owning_worktree_and_updates_its_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, tip) = repo_with_remote_branch(tmp.path());
+        diverge_local_feat_r(&repo);
+        let wt = tmp.path().canonicalize().unwrap().join("wt");
+        git_out(&repo, &["worktree", "add", "-q", wt.to_str().unwrap(), "feat/r"]);
+
+        assert_eq!(sync_with_origin(repo.to_str().unwrap(), "feat/r", true).unwrap(), None);
+        assert_eq!(git_out(&wt, &["rev-parse", "HEAD"]), tip);
+    }
+
+    #[test]
+    fn sync_never_touches_a_dirty_worktree() {
+        for (diverged, reset) in [(false, false), (true, true)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (repo, _) = repo_with_remote_branch(tmp.path());
+            if diverged {
+                diverge_local_feat_r(&repo);
+            } else {
+                git_out(&repo, &["branch", "feat/r", "main"]);
+            }
+            let before = git_out(&repo, &["rev-parse", "feat/r"]);
+            let wt = tmp.path().canonicalize().unwrap().join("wt");
+            git_out(&repo, &["worktree", "add", "-q", wt.to_str().unwrap(), "feat/r"]);
+            fs::write(wt.join("wip.txt"), "unsaved").unwrap();
+
+            let warning = sync_with_origin(repo.to_str().unwrap(), "feat/r", reset).unwrap();
+            assert!(warning.unwrap().contains("uncommitted"));
+            assert_eq!(git_out(&wt, &["rev-parse", "HEAD"]), before);
+            assert!(wt.join("wip.txt").exists());
+        }
+    }
+
+    #[test]
+    fn set_upstream_origin_tracks_the_same_named_remote_branch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, _) = repo_with_remote_branch(tmp.path());
+        git_out(&repo, &["branch", "feat/r", "main"]);
+        set_upstream_origin(repo.to_str().unwrap(), "feat/r").unwrap();
+        assert_eq!(git_out(&repo, &["config", "branch.feat/r.remote"]), "origin");
+        assert_eq!(git_out(&repo, &["config", "branch.feat/r.merge"]), "refs/heads/feat/r");
+    }
+
+    #[test]
+    fn fetch_branch_reports_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, _) = repo_behind_origin(tmp.path());
+        assert!(fetch_branch(repo.to_str().unwrap(), "does-not-exist").is_err());
     }
 }
